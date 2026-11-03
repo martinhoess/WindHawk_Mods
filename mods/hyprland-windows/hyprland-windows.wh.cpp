@@ -1,11 +1,11 @@
 // ==WindhawkMod==
 // @id              hyprland-windows
 // @name            Hyprland Windows
-// @description     Hyprland-style window handling: move, resize, maximize and close windows with Win + mouse from anywhere on them, hide title bars, color window borders, and go round the virtual desktops with Win+Tab
-// @version         1.2.1
+// @description     Hyprland-style window handling: move, resize, maximize and close windows with Win + mouse from anywhere on them, hide title bars, color window borders, and go round the virtual desktops with Win+Tab. Fork: the mouse wheel grows a window on where there is room and keeps it on its monitor
+// @version         1.2.1-mh.1
 // @author          hiword9
 // @github          https://github.com/HiWord9
-// @homepage        https://github.com/HiWord9/hyprland-windows
+// @homepage        https://github.com/martinhoess/WindHawk_Mods/tree/main/mods/hyprland-windows
 // @include         *
 // @compilerOptions -lcomctl32 -ldwmapi -lgdi32 -lole32 -luuid
 // @license         GPL-3.0
@@ -14,6 +14,20 @@
 // ==WindhawkModReadme==
 /*
 # Hyprland Windows
+
+> **Fork** of [Hyprland Windows](https://github.com/HiWord9/hyprland-windows)
+> 1.2.1 by hiword9, published under the same license (GPL-3.0). Changes in
+> this fork, all to **Win + mouse wheel**:
+>
+> * A window that reaches the height or width of its monitor's work area
+>   stops growing only in that direction and grows on in the other, until it
+>   fills the work area. Upstream stops both at once, to keep the shape.
+> * Growing, the window is pulled into the work area of the monitor that holds
+>   most of it: it no longer grows past the top or bottom edge (upstream let a
+>   window that was not centered stick out), and one that stuck out of the
+>   monitor or hung across two monitors ends up fully on one.
+> * Turning back shrinks the side that grew on alone first, so a notch down
+>   still undoes a notch up.
 
 Window handling the way Hyprland does it, on Windows.
 
@@ -730,7 +744,7 @@ bool SnapAllowedWith(bool modifierDown);
 bool SnapAllowed();
 void BeginDragSnap(HWND root, WPARAM kind, POINT pt);
 void EndDragSnap(HWND hwnd);
-bool ScaleDraggedWindow(HWND hwnd, double factor);
+bool ScaleDraggedWindow(HWND hwnd, double factorX, double factorY);
 std::vector<HWND> SnapshotSnappedWindows();
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -4704,14 +4718,16 @@ struct ScaleState {
     HWND hwnd;
     RECT applied;  // the frame that step left
     double left, top, width, height;
+    double ratio;  // width to height before the first step, to shrink back to
 };
 thread_local ScaleState g_scale;
 
 // On the window's own thread. By the step for every notch, either way the
 // same, so that a notch up and one down come back to where they began - and
 // as far as the window lets itself be sized, and no larger than its monitor's
-// work area, which a window keeps its shape by stopping at. Around its center,
-// or the cursor, as the settings have it.
+// work area. A side that has reached it stops while the other grows on, and
+// a growing window is pulled into the work area. Around its center, or the
+// cursor, as the settings have it.
 void ScaleWindow(HWND root, int wheelDelta) {
     if (!wheelDelta || !CanScale(root)) {
         return;
@@ -4727,12 +4743,21 @@ void ScaleWindow(HWND root, int wheelDelta) {
         return;
     }
     if (g_scale.hwnd != root || !EqualRect(&g_scale.applied, &frame)) {
+        // Mid-move the drag sizes the window itself, so the steps never find
+        // it as they left it: the shape to shrink back to stays the turn's.
+        // shortcut: a later drag of the same window can still inherit an old
+        // ratio, keep it in SnapState if that ever shows.
+        bool keepRatio = g_scale.hwnd == root && IsInMoveSizeLoop();
+        double ratio = keepRatio ? g_scale.ratio
+                                 : (double)(frame.right - frame.left) /
+                                       (frame.bottom - frame.top);
         g_scale = {root,
                    frame,
                    (double)frame.left,
                    (double)frame.top,
                    (double)(frame.right - frame.left),
-                   (double)(frame.bottom - frame.top)};
+                   (double)(frame.bottom - frame.top),
+                   ratio};
     }
 
     MINMAXINFO limits{};
@@ -4747,21 +4772,35 @@ void ScaleWindow(HWND root, int wheelDelta) {
 
     double factor = pow(1 + g_settings.wheelStep / 100.0,
                         (double)wheelDelta / WHEEL_DELTA);
-    double most = std::min(
-        {(work.right - work.left) / g_scale.width,
-         (work.bottom - work.top) / g_scale.height,
-         (limits.ptMaxTrackSize.x - extraW) / g_scale.width,
-         (limits.ptMaxTrackSize.y - extraH) / g_scale.height});
+    double mostX = std::min((double)(work.right - work.left),
+                            (double)(limits.ptMaxTrackSize.x - extraW)) /
+                   g_scale.width;
+    double mostY = std::min((double)(work.bottom - work.top),
+                            (double)(limits.ptMaxTrackSize.y - extraH)) /
+                   g_scale.height;
     double least = std::max((limits.ptMinTrackSize.x - extraW) / g_scale.width,
                             (limits.ptMinTrackSize.y - extraH) / g_scale.height);
     // Only ever towards a limit: a window already past one is not made to
     // jump to it, the other way.
+    double factorX, factorY;
     if (factor > 1) {
-        factor = std::min(factor, std::max(most, 1.0));
+        factorX = std::min(factor, std::max(mostX, 1.0));
+        factorY = std::min(factor, std::max(mostY, 1.0));
     } else {
         factor = std::max(factor, std::min(least, 1.0));
+        // The side that grew on alone shrinks alone first, back to the
+        // shape the window had, so that a notch down undoes a notch up.
+        double w = g_scale.width, h = g_scale.height, r = g_scale.ratio;
+        factorX = std::min(1.0, std::max(factor, h * factor * r / w));
+        factorY = std::min(1.0, std::max(factor, w * factor / r / h));
     }
-    if (factor == 1) {
+    // A turn up pulls the window into the work area on both axes, also one
+    // that is already as large as it may be.
+    bool pull = factor > 1;
+    bool inside = g_scale.left >= work.left && g_scale.top >= work.top &&
+                  g_scale.left + g_scale.width <= work.right &&
+                  g_scale.top + g_scale.height <= work.bottom;
+    if (factorX == 1 && factorY == 1 && (!pull || inside)) {
         return;
     }
     if (IsInMoveSizeLoop()) {
@@ -4769,7 +4808,7 @@ void ScaleWindow(HWND root, int wheelDelta) {
         // started with at the next move of the mouse: the size goes to the
         // drag's subclass, which keeps it up (snap.cpp). Mid-resize, the size
         // is the cursor's.
-        ScaleDraggedWindow(root, factor);
+        ScaleDraggedWindow(root, factorX, factorY);
         return;
     }
 
@@ -4781,10 +4820,19 @@ void ScaleWindow(HWND root, int wheelDelta) {
         anchorX = cursor.x;
         anchorY = cursor.y;
     }
-    g_scale.left = anchorX - (anchorX - g_scale.left) * factor;
-    g_scale.top = anchorY - (anchorY - g_scale.top) * factor;
-    g_scale.width *= factor;
-    g_scale.height *= factor;
+    // Growing, the window is pulled into the work area, even one that stuck
+    // out of it before: only the room on the monitor counts. Shrinking keeps
+    // it within where it was anyway.
+    auto place = [pull](double& pos, double& size, double anchor, double f,
+                        LONG workLow, LONG workHigh) {
+        size *= f;
+        pos = anchor - (anchor - pos) * f;
+        if (pull) {
+            pos = std::max((double)workLow, std::min(pos, workHigh - size));
+        }
+    };
+    place(g_scale.left, g_scale.width, anchorX, factorX, work.left, work.right);
+    place(g_scale.top, g_scale.height, anchorY, factorY, work.top, work.bottom);
     int left = (int)lround(g_scale.left), top = (int)lround(g_scale.top);
     RECT target = FrameToWindow(
         RECT{left, top, left + (int)lround(g_scale.width),
@@ -5842,7 +5890,7 @@ void AdjustMove(HWND hwnd, const SnapState& state, RECT* rc) {
 // every notch, until the window had crept out from under the cursor.
 // Returns false if this is not a move of the mod's, which then has no size to
 // keep up.
-bool ScaleDraggedWindow(HWND hwnd, double factor) {
+bool ScaleDraggedWindow(HWND hwnd, double factorX, double factorY) {
     POINT cursor;
     RECT window;
     if (!GetCursorPos(&cursor) || !GetWindowRect(hwnd, &window)) {
@@ -5873,14 +5921,14 @@ bool ScaleDraggedWindow(HWND hwnd, double factor) {
             state.holdX = offset.x - inset.left;
             state.holdY = offset.y - inset.top;
         }
-        double width = state.scaledWidth * factor;
-        double height = state.scaledHeight * factor;
+        double width = state.scaledWidth * factorX;
+        double height = state.scaledHeight * factorY;
         if (g_settings.wheelAnchor == WheelAnchor::Center) {
             state.holdX += (width - state.scaledWidth) / 2;
             state.holdY += (height - state.scaledHeight) / 2;
         } else {
-            state.holdX *= factor;
-            state.holdY *= factor;
+            state.holdX *= factorX;
+            state.holdY *= factorY;
         }
         state.scaledWidth = width;
         state.scaledHeight = height;

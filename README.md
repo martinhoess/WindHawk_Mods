@@ -79,6 +79,17 @@ See the [mod README](mods/right-click-ring/) for the roadmap (user-configurable 
 
 ---
 
+### [Hyprland Windows (fork)](mods/hyprland-windows/)
+
+> Fork of [Hyprland Windows](https://github.com/HiWord9/hyprland-windows) by hiword9 (GPL-3.0). Hyprland-style window handling with Win + mouse, with a mouse wheel that grows a window on where there is room.
+
+**Fork changes**
+- Win + mouse wheel: a side that reaches the monitor's work area stops, the other grows on until the window fills it
+- Growing pulls the window into the work area of its monitor, also when it stuck out or hung across two monitors
+- A notch down still undoes a notch up
+
+---
+
 ### [Secondary Monitor Pin (fork)](mods/secondary-monitor-pin/)
 
 > Fork of [Secondary Monitor Pin](https://github.com/ramensoftware/windhawk-mods/blob/main/mods/secondary-monitor-pin.wh.cpp) by tafadias (MIT). Pins windows on secondary monitors to all virtual desktops, plus a list of monitors that are left out.
@@ -102,4 +113,4 @@ See the [mod README](mods/right-click-ring/) for the roadmap (user-configurable 
 
 ## License
 
-[WTFPL](LICENSE) — Do What The Fuck You Want To Public License, for the mods written here. The forks keep their original license (MIT or GPL-3.0-only, see the `@license` line of each mod).
+[WTFPL](LICENSE) — Do What The Fuck You Want To Public License, for the mods written here. The forks keep their original license (MIT, GPL-3.0-only or GPL-3.0, see the `@license` line of each mod).
