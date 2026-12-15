@@ -2,7 +2,7 @@
 // @id              system-tray-folders
 // @name            System Tray Folders
 // @description     Group icons in the Windows 11 "Show hidden icons" tray flyout into folders. Fork with an expanded groups style for Tray Overflow List and a right-click menu to hide icons
-// @version         1.0.0-mh.2
+// @version         1.0.0-mh.3
 // @author          Ris Peng
 // @github          https://github.com/RisPNG
 // @homepage        https://github.com/martinhoess/WindHawk_Mods/tree/main/mods/system-tray-folders
@@ -1387,6 +1387,16 @@ void ShowHideMenu(OverflowState& state,
     if (apps.empty()) {
         return;
     }
+    // Same order as the flyout: folders in settings order, icons without a
+    // folder before or after them.
+    int looseRank = g_settings.foldersAtEnd ? -1 : (int)g_settings.folders.size();
+    auto rank = [looseRank](auto const& icon) {
+        return icon->folder >= 0 ? icon->folder : looseRank;
+    };
+    std::stable_sort(apps.begin(), apps.end(),
+                     [&rank](auto const& a, auto const& b) {
+                         return rank(a) < rank(b);
+                     });
 
     Controls::MenuFlyout menu;
     auto items = menu.Items();
