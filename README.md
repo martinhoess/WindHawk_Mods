@@ -102,7 +102,7 @@ See the [mod README](mods/right-click-ring/) for the roadmap (user-configurable 
 
 ### [System Tray Folders (fork)](mods/system-tray-folders/)
 
-> Fork of [System Tray Folders](https://github.com/ramensoftware/windhawk-mods/blob/main/mods/system-tray-folders.wh.cpp) by Ris Peng (GPL-3.0-only). Groups hidden tray icons into folders, plus an expanded groups style.
+> Fork of [System Tray Folders](https://github.com/ramensoftware/windhawk-mods/blob/main/mods/system-tray-folders.wh.cpp) by Ris Peng (GPL-3.0-only). Groups hidden tray icons into folders, plus an expanded groups style and a right-click menu to hide icons.
 
 **Fork changes**
 - Setting *Folder style* → *Expanded groups*: each folder's icons appear directly under a header row (name right-aligned, glyph far right, dimmed, divider below)

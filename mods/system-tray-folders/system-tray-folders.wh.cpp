@@ -1,8 +1,8 @@
 // ==WindhawkMod==
 // @id              system-tray-folders
 // @name            System Tray Folders
-// @description     Group icons in the Windows 11 "Show hidden icons" tray flyout into folders. Fork with an expanded groups style for Tray Overflow List
-// @version         1.0.0-mh.1
+// @description     Group icons in the Windows 11 "Show hidden icons" tray flyout into folders. Fork with an expanded groups style for Tray Overflow List and a right-click menu to hide icons
+// @version         1.0.0-mh.2
 // @author          Ris Peng
 // @github          https://github.com/RisPNG
 // @homepage        https://github.com/martinhoess/WindHawk_Mods/tree/main/mods/system-tray-folders
@@ -33,6 +33,16 @@
 >   folder is needed.
 > * In groups mode a divider row separates the groups from the icons that
 >   aren't in any folder.
+> * Right-click an empty spot of the flyout, a group header or a folder tile
+>   to get a menu of the apps in the flyout. Unchecking an app hides its icon
+>   from the flyout, checking it brings the icon back. While icons are hidden,
+>   the menu's first entry shows them until the flyout closes. Hidden apps are
+>   kept in the mod's storage, not in the settings. The last visible app
+>   can't be hidden. **Ignore hidden apps** in the settings shows everything
+>   again. Idea from
+>   [Tray Icon Toggle](https://github.com/leandroribeir0/tray-icon-toggle)
+>   by Leandro Ribeiro (GPL-3.0-only), no code taken from it.
+> * The mod is also active without any folder, for hiding alone.
 > * Meant to be used together with
 >   [Tray Overflow List](https://github.com/ramensoftware/windhawk-mods/blob/main/mods/tray-overflow-list.wh.cpp),
 >   which turns the flyout into a one-column list. In the plain icon grid a
@@ -79,8 +89,7 @@ A pattern without wildcards must match the whole name. Use `*` for any text
 and `?` for a single character, e.g. `Razer*` or `*Graphics Command Center`.
 
 An icon goes into the first folder with a matching pattern. Icons that match
-nothing stay in the main grid. Until a folder has icons (or **Show empty
-folders** is on), the mod unloads itself and leaves the flyout alone.
+nothing stay in the main grid.
 
 An empty row in the **Folders** or **Icons** list is skipped, but two empty rows
 in a row end the list.
@@ -130,6 +139,11 @@ haven't been tested.
   $options:
   - tiles: Folder tiles
   - groups: Expanded groups
+- ignoreHiddenApps: false
+  $name: Ignore hidden apps
+  $description: >-
+    Show all icons, including apps hidden through the right-click menu, and turn
+    the menu off. The list of hidden apps is kept.
 */
 // ==/WindhawkModSettings==
 
@@ -149,6 +163,7 @@ haven't been tested.
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -160,6 +175,7 @@ haven't been tested.
 #include <winrt/Windows.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Data.h>
+#include <winrt/Windows.UI.Xaml.Input.h>
 #include <winrt/Windows.UI.Xaml.Markup.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
 #include <winrt/Windows.UI.Xaml.h>
@@ -200,9 +216,42 @@ struct Settings {
     bool foldersAtEnd = false;
     bool showEmptyFolders = false;
     bool groups = false;
+    bool ignoreHiddenApps = false;
 };
 
 Settings g_settings;
+
+// Apps hidden through the right-click menu, by lowercase app name. Only used
+// on the tray thread after Wh_ModInit.
+[[clang::no_destroy]] std::unordered_set<std::wstring> g_hiddenApps;
+
+void LoadHiddenApps() {
+    // shortcut: values longer than the buffer are cut off, a few hundred hidden
+    // apps would be needed for that.
+    WCHAR buffer[8192] = L"";
+    Wh_GetStringValue(L"hiddenApps", buffer, ARRAYSIZE(buffer));
+    g_hiddenApps.clear();
+    std::wstring_view rest = buffer;
+    while (!rest.empty()) {
+        size_t end = rest.find(L'\n');
+        if (auto key = rest.substr(0, end); !key.empty()) {
+            g_hiddenApps.emplace(key);
+        }
+        if (end == std::wstring_view::npos) {
+            break;
+        }
+        rest.remove_prefix(end + 1);
+    }
+}
+
+void SaveHiddenApps() {
+    std::wstring value;
+    for (auto const& key : g_hiddenApps) {
+        value += key;
+        value += L'\n';
+    }
+    Wh_SetStringValue(L"hiddenApps", value.c_str());
+}
 
 std::wstring ToLower(std::wstring s) {
     if (!s.empty()) {
@@ -311,6 +360,8 @@ Settings LoadSettings() {
                                  .get(),
                              L"groups") == 0;
 
+    settings.ignoreHiddenApps = Wh_GetIntSetting(L"ignoreHiddenApps");
+
     if (!settings.showEmptyFolders &&
         std::all_of(settings.folders.begin(), settings.folders.end(),
                     [](FolderConfig const& folder) {
@@ -413,6 +464,13 @@ struct IconInfo {
     Media::ImageSource image{nullptr};
     int folder = -1;
 };
+
+// Only the app name, it comes from the executable and stays stable. Names
+// and tooltips can carry a changing status.
+bool IsHidden(IconInfo const& icon) {
+    return !g_settings.ignoreHiddenApps && !icon.lowerAppName.empty() &&
+           g_hiddenApps.contains(icon.lowerAppName);
+}
 
 [[clang::no_destroy]] Markup::IXamlMember g_contentVmMember{nullptr};
 [[clang::no_destroy]] Markup::IXamlMember g_configurationMember{nullptr};
@@ -589,6 +647,14 @@ struct OverflowState : std::enable_shared_from_this<OverflowState> {
     double tileHeight = 0;
 
     std::unordered_map<void*, std::shared_ptr<IconInfo>> iconCache;
+    // All icons of the last rebuild, hidden ones included, for the menu.
+    std::vector<std::shared_ptr<IconInfo>> menuIcons;
+    wf::IInspectable rightTappedHandler{nullptr};
+    // Kept to close the menu and revoke its handlers before the mod unloads.
+    Controls::MenuFlyout hideMenu{nullptr};
+    std::vector<std::pair<Controls::ToggleMenuFlyoutItem, winrt::event_token>>
+        hideMenuClicks;
+    bool showHidden = false;
 
     int openFolder = -1;
     bool settingItemsSource = false;
@@ -993,6 +1059,7 @@ void Rebuild(OverflowState& state, bool opening) {
         bool logIcons = opening || state.iconCache.empty();
         if (opening) {
             state.iconCache.clear();
+            state.showHidden = false;
         }
         std::unordered_map<void*, std::shared_ptr<IconInfo>> iconCache;
         std::vector<std::shared_ptr<IconInfo>> icons;
@@ -1019,6 +1086,10 @@ void Rebuild(OverflowState& state, bool opening) {
             icons.push_back(std::move(info));
         }
         state.iconCache = std::move(iconCache);
+        state.menuIcons = icons;
+        if (!state.showHidden) {
+            std::erase_if(icons, [](auto const& icon) { return IsHidden(*icon); });
+        }
 
         std::vector<int> folderCounts(folders.size());
         for (const auto& icon : icons) {
@@ -1259,6 +1330,104 @@ void OnItemsSourceChanged(OverflowState& state) {
 
 void Detach(OverflowState& state);
 
+////////////////////////////////////////////////////////////////////////////////
+// Hide menu
+
+bool IsInsideIconView(DependencyObject element) {
+    for (; element; element = Media::VisualTreeHelper::GetParent(element)) {
+        auto className = winrt::get_class_name(element);
+        if (className == L"SystemTray.NotifyIconView" ||
+            className == L"SystemTray.IconView") {
+            return true;
+        }
+    }
+    return false;
+}
+
+void CloseHideMenu(OverflowState& state) {
+    for (auto& [item, token] : std::exchange(state.hideMenuClicks, {})) {
+        item.Click(token);
+    }
+    if (state.hideMenu) {
+        std::exchange(state.hideMenu, nullptr).Hide();
+    }
+}
+
+void ShowHideMenu(OverflowState& state,
+                  UIElement const& target,
+                  wf::Point point) {
+    CloseHideMenu(state);
+    // With the list ignored, its checkmarks would be wrong.
+    if (g_settings.ignoreHiddenApps) {
+        return;
+    }
+
+    auto weakState = state.weak_from_this();
+    auto rebuild = [weakState] {
+        if (auto state = weakState.lock(); state && state->attached) {
+            Rebuild(*state);
+        }
+    };
+
+    // One entry per app, in flyout order.
+    std::vector<std::shared_ptr<IconInfo>> apps;
+    std::unordered_set<std::wstring> seen;
+    int visible = 0;
+    bool anyHidden = false;
+    for (auto const& icon : state.menuIcons) {
+        if (icon->lowerAppName.empty() ||
+            !seen.insert(icon->lowerAppName).second) {
+            continue;
+        }
+        bool hidden = IsHidden(*icon);
+        anyHidden |= hidden;
+        visible += !hidden;
+        apps.push_back(icon);
+    }
+    if (apps.empty()) {
+        return;
+    }
+
+    Controls::MenuFlyout menu;
+    auto items = menu.Items();
+    auto addItem = [&](std::wstring const& text, bool checked, bool enabled,
+                       std::function<void()> onClick) {
+        Controls::ToggleMenuFlyoutItem item;
+        item.Text(text);
+        item.IsChecked(checked);
+        item.IsEnabled(enabled);
+        auto token = item.Click([onClick = std::move(onClick)](
+                                    auto const&, auto const&) { onClick(); });
+        state.hideMenuClicks.emplace_back(item, token);
+        items.Append(item);
+    };
+
+    if (anyHidden) {
+        addItem(L"Show hidden icons until the flyout closes", state.showHidden,
+                true, [weakState, rebuild] {
+                    if (auto state = weakState.lock()) {
+                        state->showHidden = !state->showHidden;
+                        rebuild();
+                    }
+                });
+        items.Append(Controls::MenuFlyoutSeparator());
+    }
+    for (auto const& icon : apps) {
+        bool hidden = IsHidden(*icon);
+        // The last visible app stays, so the flyout never ends up empty.
+        addItem(icon->appName, !hidden, hidden || visible > 1,
+                [key = icon->lowerAppName, rebuild] {
+                    if (!g_hiddenApps.erase(key)) {
+                        g_hiddenApps.insert(key);
+                    }
+                    SaveHiddenApps();
+                    rebuild();
+                });
+    }
+    state.hideMenu = menu;
+    menu.ShowAt(target, point);
+}
+
 void Attach(OverflowState& state,
             Controls::Control const& overflow,
             Controls::ItemsControl const& itemsControl) try {
@@ -1283,6 +1452,32 @@ void Attach(OverflowState& state,
             }
         });
     state.itemsSourceCallbackRegistered = true;
+
+    // Right-click on anything but a tray icon (empty space, group header,
+    // folder tile) opens the hide menu. Handled events too, because the list
+    // items mark right-clicks as handled.
+    state.rightTappedHandler = winrt::box_value(Input::RightTappedEventHandler(
+        [weakState = state.weak_from_this()](
+            wf::IInspectable const& sender,
+            Input::RightTappedRoutedEventArgs const& e) {
+            auto state = weakState.lock();
+            if (!state || !state->attached || g_unloading) {
+                return;
+            }
+            try {
+                auto source = e.OriginalSource().try_as<DependencyObject>();
+                if (!source || IsInsideIconView(source)) {
+                    return;
+                }
+                auto target = sender.as<UIElement>();
+                e.Handled(true);
+                ShowHideMenu(*state, target, e.GetPosition(target));
+            } catch (...) {
+                Wh_Log(L"Hide menu failed");
+            }
+        }));
+    overflow.AddHandler(UIElement::RightTappedEvent(), state.rightTappedHandler,
+                        true);
 
     auto icons = GetOverflowIcons(overflow);
     state.itemsSourceOverridden = itemsControl.ItemsSource() != icons;
@@ -1331,6 +1526,15 @@ void Detach(OverflowState& state) {
 
     if (auto token = std::exchange(state.loadedToken, {}); token && overflow) {
         overflow.Loaded(token);
+    }
+
+    step([&] { CloseHideMenu(state); });
+
+    if (auto handler = std::exchange(state.rightTappedHandler, nullptr);
+        handler && overflow) {
+        step([&] {
+            overflow.RemoveHandler(UIElement::RightTappedEvent(), handler);
+        });
     }
 
     if (state.originalIcons && state.originalIconsChangedToken) {
@@ -1416,6 +1620,8 @@ void Detach(OverflowState& state) {
     state.openFolder = -1;
     state.islandWindow = nullptr;
     state.iconCache.clear();
+    state.menuIcons.clear();
+    state.showHidden = false;
     state.tileWidth = 0;
     state.tileHeight = 0;
 
@@ -1441,9 +1647,6 @@ std::shared_ptr<OverflowState> EnsureAttached(
     }
 
     g_overflowThreadId = GetCurrentThreadId();
-    if (g_settings.folders.empty()) {
-        return nullptr;
-    }
 
     auto state = FindState(manager);
     if (state && state->detaching) {
@@ -1542,10 +1745,7 @@ void ApplyPendingSettings() {
             continue;
         }
         try {
-            if (g_settings.folders.empty()) {
-                std::erase(*g_states, state);
-                Detach(*state);
-            } else if (state->attached) {
+            if (state->attached) {
                 state->openFolder = -1;
                 Rebuild(*state);
             }
@@ -1952,10 +2152,7 @@ BOOL Wh_ModInit() {
     Wh_Log(L">");
 
     g_settings = LoadSettings();
-    if (g_settings.folders.empty()) {
-        Wh_Log(L"No folder has icons, nothing to do");
-        return FALSE;
-    }
+    LoadHiddenApps();
 
     if (HMODULE systemTrayModule = GetSystemTrayModuleHandle()) {
         g_systemTrayModuleHooked = true;
